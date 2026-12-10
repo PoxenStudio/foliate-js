@@ -621,8 +621,11 @@ export class View extends HTMLElement {
     }
     async * #searchBook(matcher, query) {
         const { sections } = this.book
-        for (const [index, { createDocument }] of sections.entries()) {
+        for (const [index, { createDocument, linear }] of sections.entries()) {
             if (!createDocument) continue
+            // Non-linear spine items (cover, and the WordDumb word_wise.xhtml
+            // glossary) are not reading content; keep them out of search.
+            if (linear === 'no') continue
             const doc = await createDocument()
             const subitems = Array.from(matcher(doc, query), match => this.#toSearchMatch(index, match))
             const progress = (index + 1) / sections.length
