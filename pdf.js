@@ -534,6 +534,7 @@ const PAGE_COVERAGE_GRID = 32
 const MAX_KEPT_IMAGE_COVERAGE = 0.5
 const PIXEL_STRIP_ROWS = 256
 const THUMBNAIL_MAX_DIM = 128
+const PHOTO_ANALYSIS_MAX_DIM = 720
 const FEATURE_GRID = 10
 const FEATURE_MAX_SAMPLES = 1000
 
@@ -689,6 +690,7 @@ export const extractPageFeatures = (data, width, height) => {
     const pixelCount = width * height
     const stride = Math.max(1, Math.round(data.length / pixelCount))
     const buckets = new Uint32Array(4096)
+    const luminanceBuckets = new Uint32Array(64)
     const blockLuminance = new Float64Array(FEATURE_GRID * FEATURE_GRID)
     const blockCounts = new Uint32Array(FEATURE_GRID * FEATURE_GRID)
     let samples = 0
@@ -735,6 +737,7 @@ export const extractPageFeatures = (data, width, height) => {
                     if (chroma > 0.06) chromatic++
                     blockLuminance[blockIndex] += luminance
                     blockCounts[blockIndex]++
+                    luminanceBuckets[Math.min(63, Math.floor(luminance * 64))]++
                     buckets[((data[index] >> 4) << 8) | ((data[index + 1] >> 4) << 4) | (data[index + 2] >> 4)]++
                 }
             }
@@ -799,8 +802,18 @@ export const extractPageFeatures = (data, width, height) => {
     const borderVariance = (brSqSum / borderN - (brSum / borderN) ** 2)
         + (bgSqSum / borderN - (bgSum / borderN) ** 2)
         + (bbSqSum / borderN - (bbSum / borderN) ** 2)
+    let paperRemaining = Math.max(1, Math.ceil(samples * 0.2))
+    let paperSum = 0
+    let paperCount = 0
+    for (let bin = 63; bin >= 0 && paperRemaining > 0; bin--) {
+        const take = Math.min(paperRemaining, luminanceBuckets[bin])
+        paperSum += ((bin + 0.5) / 64) * take
+        paperCount += take
+        paperRemaining -= take
+    }
 
     return {
+        paperLuminance: paperCount > 0 ? paperSum / paperCount : 1,
         luminanceVariance,
         highLuminanceRatio: highLuminance / samples,
         saturatedPixelRatio: saturated / samples,
@@ -907,12 +920,26 @@ export const applyColorMatrixPixels = (data, matrix) => {
     }
 }
 
-export const remapScanPixels = (data, width, height, foreground, background) => {
+export const remapScanPixels = (data, width, height, foreground, background, options = {}) => {
+    const { photoRects = null, offsetY = 0, paperLuminance = 1 } = options
+    const paperUpper = Math.max(0.58, Math.min(0.90, paperLuminance * 0.92))
     const fg = typeof foreground === 'string' ? parseHexColor(foreground) : foreground
     const bg = typeof background === 'string' ? parseHexColor(background) : background
     if (!fg || !bg) return false
     const pixelCount = width * height
     const stride = Math.max(1, Math.round(data.length / Math.max(1, pixelCount)))
+    let photoMask = null
+    if (photoRects?.length) {
+        for (const [x0, y0, x1, y1] of photoRects) {
+            const startY = Math.max(0, y0 - offsetY)
+            const endY = Math.min(height, y1 - offsetY)
+            const startX = Math.max(0, x0)
+            const endX = Math.min(width, x1)
+            if (endY <= startY || endX <= startX) continue
+            if (!photoMask) photoMask = new Uint8Array(pixelCount)
+            for (let y = startY; y < endY; y++) photoMask.fill(1, y * width + startX, y * width + endX)
+        }
+    }
     for (let p = 0, i = 0; p < pixelCount; p++, i += stride) {
         if (i + 2 >= data.length) break
         const r = data[i] / 255
@@ -922,7 +949,7 @@ export const remapScanPixels = (data, width, height, foreground, background) => 
         const min = Math.min(r, g, b)
         const chroma = max - min
         const luminance = r * LUMA[0] + g * LUMA[1] + b * LUMA[2]
-        const t = smoothStep(0.34, 0.58, luminance)
+        const t = smoothStep(0.34, paperUpper, luminance)
         const paperWeight = t * t * (3 - 2 * t)
         const inkWeight = 1 - paperWeight
         let outR = fg[0] * inkWeight + bg[0] * paperWeight
@@ -937,6 +964,7 @@ export const remapScanPixels = (data, width, height, foreground, background) => 
         }
         let photoWeight = smoothStep(0.14, 0.32, chroma)
         if (luminance > 0.82) photoWeight *= smoothStep(0.30, 0.50, chroma)
+        if (photoMask?.[p]) photoWeight = 1
         if (photoWeight > 0) {
             let photoR = r
             let photoG = g
@@ -984,6 +1012,156 @@ export const remapStencilPixels = (data, width, height, foreground, background) 
     return true
 }
 
+export const detectPhotoRectsFromPixels = (data, width, height) => {
+    if (!data || width < 8 || height < 8) return []
+    const pixelCount = width * height
+    const stride = Math.max(1, Math.round(data.length / Math.max(1, pixelCount)))
+    const lum = new Float32Array(pixelCount)
+    const chroma = new Float32Array(pixelCount)
+    for (let p = 0, i = 0; p < pixelCount; p++, i += stride) {
+        if (i + 2 >= data.length) return []
+        const r = data[i] / 255
+        const g = data[i + 1] / 255
+        const b = data[i + 2] / 255
+        lum[p] = r * LUMA[0] + g * LUMA[1] + b * LUMA[2]
+        chroma[p] = Math.max(r, g, b) - Math.min(r, g, b)
+    }
+    const iw = width + 1
+    const sum = new Float64Array(iw * (height + 1))
+    const sumSq = new Float64Array(iw * (height + 1))
+    for (let y = 0; y < height; y++) {
+        let rowSum = 0
+        let rowSqSum = 0
+        const rowBase = (y + 1) * iw
+        const prevBase = y * iw
+        for (let x = 0; x < width; x++) {
+            const v = lum[y * width + x]
+            rowSum += v
+            rowSqSum += v * v
+            sum[rowBase + x + 1] = sum[prevBase + x + 1] + rowSum
+            sumSq[rowBase + x + 1] = sumSq[prevBase + x + 1] + rowSqSum
+        }
+    }
+    const rectSum = (table, x0, y0, x1, y1) => table[y1 * iw + x1] - table[y0 * iw + x1]
+        - table[y1 * iw + x0] + table[y0 * iw + x0]
+    const dense = new Uint8Array(pixelCount)
+    const rowDense = new Uint32Array(height)
+    const rowPaper = new Uint32Array(height)
+    const rowMid = new Uint32Array(height)
+    const rowColor = new Uint32Array(height)
+    const rowVariance = new Float64Array(height)
+    for (let y = 0; y < height; y++) {
+        const y0 = Math.max(0, y - 1)
+        const y1 = Math.min(height, y + 2)
+        for (let x = 0; x < width; x++) {
+            const p = y * width + x
+            const c = chroma[p]
+            const l = lum[p]
+            const paper = c < 0.08 && l > 0.88
+            const x0 = Math.max(0, x - 1)
+            const x1 = Math.min(width, x + 2)
+            const n = (x1 - x0) * (y1 - y0)
+            const mean = rectSum(sum, x0, y0, x1, y1) / n
+            const variance = Math.max(0, rectSum(sumSq, x0, y0, x1, y1) / n - mean * mean)
+            rowVariance[y] += variance
+            const isDense = !paper || variance >= 0.00055
+            if (isDense) {
+                dense[p] = 1
+                rowDense[y]++
+            }
+            if (paper) rowPaper[y]++
+            if (c >= 0.12) rowColor[y]++
+            else if (l > 0.38 && l <= 0.88) rowMid[y]++
+        }
+    }
+    const isPhotoRow = y => {
+        if (rowVariance[y] / width > 0.015) return false
+        if (rowDense[y] / width < 0.20) return false
+        const chromaRatio = rowColor[y] / width
+        const midtoneRatio = rowMid[y] / width
+        const paperRatio = rowPaper[y] / width
+        return !(chromaRatio < 0.10 && midtoneRatio < 0.28 && paperRatio >= 0.65)
+    }
+    const rawBands = []
+    let y = 0
+    while (y < height) {
+        if (!isPhotoRow(y)) {
+            y++
+            continue
+        }
+        const start = y
+        while (y < height && isPhotoRow(y)) y++
+        rawBands.push([start, y])
+    }
+    const gap = Math.max(1, Math.round(height * 0.05))
+    const bands = []
+    for (const band of rawBands) {
+        const last = bands[bands.length - 1]
+        if (last && band[0] - last[1] <= gap) last[1] = band[1]
+        else bands.push([...band])
+    }
+    const minBandHeight = Math.max(4, Math.round(height / 12))
+    const minRectHeight = Math.max(4, Math.round(height / 16))
+    const minRectWidth = Math.max(4, Math.round(width / 12))
+    const pad = Math.max(1, Math.round(width / 300))
+    const minArea = width * height * 0.05
+    const rects = []
+    for (const [y0, y1] of bands) {
+        if (y1 - y0 < minBandHeight) continue
+        const colDense = new Float32Array(width)
+        for (let x = 0; x < width; x++) {
+            let count = 0
+            for (let yy = y0; yy < y1; yy++) count += dense[yy * width + x]
+            colDense[x] = count / (y1 - y0)
+        }
+        let x = 0
+        while (x < width) {
+            if (colDense[x] < 0.15) {
+                x++
+                continue
+            }
+            const x0 = x
+            while (x < width && colDense[x] >= 0.15) x++
+            const rx0 = x0 + pad
+            const rx1 = x - pad
+            const ry0 = y0 + pad
+            const ry1 = y1 - pad
+            if (rx1 - rx0 < minRectWidth || ry1 - ry0 < minRectHeight) continue
+            if ((rx1 - rx0) * (ry1 - ry0) < minArea) continue
+            rects.push([rx0, ry0, rx1, ry1])
+        }
+    }
+    return rects
+}
+
+const detectPhotoRects = canvas => {
+    const { width, height } = canvas
+    if (width < 8 || height < 8) return []
+    const scale = Math.min(1, PHOTO_ANALYSIS_MAX_DIM / Math.max(width, height))
+    const thumbWidth = Math.max(1, Math.round(width * scale))
+    const thumbHeight = Math.max(1, Math.round(height * scale))
+    const ownerDocument = canvas.ownerDocument ?? document
+    const thumb = ownerDocument.createElement('canvas')
+    thumb.width = thumbWidth
+    thumb.height = thumbHeight
+    try {
+        const ctx = thumb.getContext('2d', { willReadFrequently: true })
+        if (!ctx) return []
+        ctx.drawImage(canvas, 0, 0, thumbWidth, thumbHeight)
+        const { data } = ctx.getImageData(0, 0, thumbWidth, thumbHeight)
+        return detectPhotoRectsFromPixels(data, thumbWidth, thumbHeight).map(rect => rect.map((value, index) => {
+            const limit = index % 2 === 0 ? width : height
+            return Math.max(0, Math.min(limit, Math.round(value / scale)))
+        }))
+    } catch (error) {
+        console.warn('[pdf-dark] failed to detect photo rects', error)
+        return []
+    } finally {
+        thumb.width = 0
+        thumb.height = 0
+    }
+}
+
 const extractCanvasFeatures = canvas => {
     const { width, height } = canvas
     if (width <= 0 || height <= 0) return null
@@ -1017,7 +1195,7 @@ export const transformCanvasPixels = (canvas, transform) => {
         for (let y = 0; y < height; y += PIXEL_STRIP_ROWS) {
             const rows = Math.min(PIXEL_STRIP_ROWS, height - y)
             const imageData = ctx.getImageData(0, y, width, rows)
-            transform(imageData.data, width, rows)
+            transform(imageData.data, width, rows, y)
             ctx.putImageData(imageData, 0, y)
         }
         return true
@@ -1027,10 +1205,10 @@ export const transformCanvasPixels = (canvas, transform) => {
     }
 }
 
-const applyScanDarkMode = (canvas, pageColors, useStencilMap = false) => {
-    transformCanvasPixels(canvas, (data, width, height) => {
+const applyScanDarkMode = (canvas, pageColors, useStencilMap = false, photoRects = null, paperLuminance = 1) => {
+    transformCanvasPixels(canvas, (data, width, height, offsetY) => {
         if (useStencilMap) remapStencilPixels(data, width, height, pageColors.foreground, pageColors.background)
-        else remapScanPixels(data, width, height, pageColors.foreground, pageColors.background)
+        else remapScanPixels(data, width, height, pageColors.foreground, pageColors.background, { photoRects, offsetY, paperLuminance })
     })
 }
 
@@ -1079,8 +1257,9 @@ const applyPdfPageColors = (canvas, pageColors, analysis, pageNumber) => {
         const features = extractCanvasFeatures(canvas)
         const kind = features ? classifyScannedPage(features) : 'photo'
         const useStencilMap = (analysis.maxMaskCoverage ?? 0) >= SCAN_IMAGE_COVERAGE
-        if (kind === 'document') applyScanDarkMode(canvas, pageColors, useStencilMap)
-        console.log(`[pdf-dark] page=${pageNumber} kind=${kind} coverage=${Math.max(analysis.maxImageCoverage, analysis.unionCoverage).toFixed(2)} textOps=${analysis.textOps} vectorOps=${analysis.vectorOps} mask=${(analysis.maxMaskCoverage ?? 0).toFixed(2)} ms=${Math.round(performance.now() - start)}`)
+        const photoRects = kind === 'document' && !useStencilMap ? detectPhotoRects(canvas) : []
+        if (kind === 'document') applyScanDarkMode(canvas, pageColors, useStencilMap, photoRects, features?.paperLuminance)
+        console.log(`[pdf-dark] page=${pageNumber} kind=${kind} coverage=${Math.max(analysis.maxImageCoverage, analysis.unionCoverage).toFixed(2)} textOps=${analysis.textOps} vectorOps=${analysis.vectorOps} mask=${(analysis.maxMaskCoverage ?? 0).toFixed(2)} photos=${photoRects.length} rects=${JSON.stringify(photoRects)} ms=${Math.round(performance.now() - start)}`)
         return
     }
     applyPageColors(canvas, colorMatrix, pageColors.keepImages ? analysis?.imageRects ?? [] : [])
