@@ -555,6 +555,7 @@ export const analyzePageOperatorList = ({ fnArray, argsArray }, baseTransform, p
     let vectorOps = 0
     let imageOps = 0
     let maxImageCoverage = 0
+    let maxMaskCoverage = 0
     let dominantRect = null
     let unionCoverage = 0
 
@@ -569,7 +570,7 @@ export const analyzePageOperatorList = ({ fnArray, argsArray }, baseTransform, p
         }
     }
 
-    const addRasterRect = (rect, keepImage) => {
+    const addRasterRect = (rect, keepImage, isMask = false) => {
         if (keepImage) imageRects.push(rect)
         imageOps++
         const width = Math.max(0, rect[2] - rect[0])
@@ -581,6 +582,7 @@ export const analyzePageOperatorList = ({ fnArray, argsArray }, baseTransform, p
             maxImageCoverage = coverage
             dominantRect = rect
         }
+        if (isMask && coverage > maxMaskCoverage) maxMaskCoverage = coverage
         markCoverage(rect)
     }
 
@@ -614,12 +616,12 @@ export const analyzePageOperatorList = ({ fnArray, argsArray }, baseTransform, p
                 addRasterRect(unitRectFromCtm(ctm), true)
                 break
             case OPS.paintImageMaskXObject:
-                addRasterRect(unitRectFromCtm(ctm), false)
+                addRasterRect(unitRectFromCtm(ctm), false, true)
                 break
             case OPS.paintImageMaskXObjectGroup: {
                 const images = Array.isArray(args?.[0]?.transform) ? args : args?.[0]
                 for (const image of images ?? []) {
-                    if (image?.transform) addRasterRect(unitRectFromCtm(multiply(ctm, image.transform)), false)
+                    if (image?.transform) addRasterRect(unitRectFromCtm(multiply(ctm, image.transform)), false, true)
                 }
                 break
             }
@@ -656,6 +658,7 @@ export const analyzePageOperatorList = ({ fnArray, argsArray }, baseTransform, p
         vectorOps,
         imageOps,
         maxImageCoverage,
+        maxMaskCoverage,
         unionCoverage,
         dominantRect,
         pageWidth,
@@ -919,11 +922,19 @@ export const remapScanPixels = (data, width, height, foreground, background) => 
         const min = Math.min(r, g, b)
         const chroma = max - min
         const luminance = r * LUMA[0] + g * LUMA[1] + b * LUMA[2]
-        const paperWeight = smoothStep(0.34, 0.58, luminance)
+        const t = smoothStep(0.34, 0.58, luminance)
+        const paperWeight = t * t * (3 - 2 * t)
         const inkWeight = 1 - paperWeight
         let outR = fg[0] * inkWeight + bg[0] * paperWeight
         let outG = fg[1] * inkWeight + bg[1] * paperWeight
         let outB = fg[2] * inkWeight + bg[2] * paperWeight
+        const lowChroma = luminance > 0.88 ? 0.20 : luminance > 0.78 ? 0.15 : 0.11
+        if (chroma < lowChroma) {
+            const keepOriginal = (chroma / lowChroma) * inkWeight
+            outR = outR * (1 - keepOriginal) + r * keepOriginal
+            outG = outG * (1 - keepOriginal) + g * keepOriginal
+            outB = outB * (1 - keepOriginal) + b * keepOriginal
+        }
         let photoWeight = smoothStep(0.14, 0.32, chroma)
         if (luminance > 0.82) photoWeight *= smoothStep(0.30, 0.50, chroma)
         if (photoWeight > 0) {
@@ -949,6 +960,26 @@ export const remapScanPixels = (data, width, height, foreground, background) => 
         data[i] = clampByte(outR * 255)
         data[i + 1] = clampByte(outG * 255)
         data[i + 2] = clampByte(outB * 255)
+    }
+    return true
+}
+
+export const remapStencilPixels = (data, width, height, foreground, background) => {
+    const fg = typeof foreground === 'string' ? parseHexColor(foreground) : foreground
+    const bg = typeof background === 'string' ? parseHexColor(background) : background
+    if (!fg || !bg) return false
+    const pixelCount = width * height
+    const stride = Math.max(1, Math.round(data.length / Math.max(1, pixelCount)))
+    for (let p = 0, i = 0; p < pixelCount; p++, i += stride) {
+        if (i + 2 >= data.length) break
+        const r = data[i] / 255
+        const g = data[i + 1] / 255
+        const b = data[i + 2] / 255
+        const luminance = clampUnit(r * LUMA[0] + g * LUMA[1] + b * LUMA[2])
+        const inkWeight = 1 - luminance
+        data[i] = clampByte((fg[0] * inkWeight + bg[0] * (1 - inkWeight)) * 255)
+        data[i + 1] = clampByte((fg[1] * inkWeight + bg[1] * (1 - inkWeight)) * 255)
+        data[i + 2] = clampByte((fg[2] * inkWeight + bg[2] * (1 - inkWeight)) * 255)
     }
     return true
 }
@@ -996,9 +1027,10 @@ export const transformCanvasPixels = (canvas, transform) => {
     }
 }
 
-const applyScanDarkMode = (canvas, pageColors) => {
+const applyScanDarkMode = (canvas, pageColors, useStencilMap = false) => {
     transformCanvasPixels(canvas, (data, width, height) => {
-        remapScanPixels(data, width, height, pageColors.foreground, pageColors.background)
+        if (useStencilMap) remapStencilPixels(data, width, height, pageColors.foreground, pageColors.background)
+        else remapScanPixels(data, width, height, pageColors.foreground, pageColors.background)
     })
 }
 
@@ -1046,8 +1078,9 @@ const applyPdfPageColors = (canvas, pageColors, analysis, pageNumber) => {
         const start = performance.now()
         const features = extractCanvasFeatures(canvas)
         const kind = features ? classifyScannedPage(features) : 'photo'
-        if (kind === 'document') applyScanDarkMode(canvas, pageColors)
-        console.log(`[pdf-dark] page=${pageNumber} kind=${kind} coverage=${Math.max(analysis.maxImageCoverage, analysis.unionCoverage).toFixed(2)} textOps=${analysis.textOps} vectorOps=${analysis.vectorOps} ms=${Math.round(performance.now() - start)}`)
+        const useStencilMap = (analysis.maxMaskCoverage ?? 0) >= SCAN_IMAGE_COVERAGE
+        if (kind === 'document') applyScanDarkMode(canvas, pageColors, useStencilMap)
+        console.log(`[pdf-dark] page=${pageNumber} kind=${kind} coverage=${Math.max(analysis.maxImageCoverage, analysis.unionCoverage).toFixed(2)} textOps=${analysis.textOps} vectorOps=${analysis.vectorOps} mask=${(analysis.maxMaskCoverage ?? 0).toFixed(2)} ms=${Math.round(performance.now() - start)}`)
         return
     }
     applyPageColors(canvas, colorMatrix, pageColors.keepImages ? analysis?.imageRects ?? [] : [])
