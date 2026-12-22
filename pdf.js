@@ -512,18 +512,82 @@ const multiply = ([a, b, c, d, e, f], [a2, b2, c2, d2, e2, f2]) => [
     a * e2 + c * f2 + e, b * e2 + d * f2 + f,
 ]
 
-// The device-space boxes of the raster images a page paints, found by replaying
-// the transforms of its operator list the way pdf.js's CanvasGraphics applies
-// them. Image masks are left out: they are filled with the current color, like
-// text, and get themed with it.
-const getImageRects = ({ fnArray, argsArray }, baseTransform) => {
-    const { OPS } = pdfjsLib
-    const rects = []
+const clampUnit = value => value <= 0 ? 0 : value >= 1 ? 1 : value
+const clampByte = value => value <= 0 ? 0 : value >= 255 ? 255 : Math.round(value)
+
+const smoothStep = (edge0, edge1, value) => {
+    if (edge0 === edge1) return value >= edge1 ? 1 : 0
+    const t = clampUnit((value - edge0) / (edge1 - edge0))
+    return t * t * (3 - 2 * t)
+}
+
+const colorLuminance = color =>
+    color ? color[0] * LUMA[0] + color[1] * LUMA[1] + color[2] * LUMA[2] : 0
+
+const SCAN_IMAGE_COVERAGE = 0.75
+const SCAN_DOMINANT_COVERAGE = 0.85
+const SCAN_TILED_COVERAGE = 0.92
+const SCAN_MAX_ASPECT_SKEW = 1.15
+const SCAN_MAX_TEXT_OPS = 10
+const SCAN_MAX_VECTOR_OPS = 20
+const PAGE_COVERAGE_GRID = 32
+const MAX_KEPT_IMAGE_COVERAGE = 0.5
+const PIXEL_STRIP_ROWS = 256
+const THUMBNAIL_MAX_DIM = 128
+const FEATURE_GRID = 10
+const FEATURE_MAX_SAMPLES = 1000
+
+const unitRectFromCtm = ([a, b, c, d, e, f]) => {
+    const xs = [e, a + e, c + e, a + c + e]
+    const ys = [f, b + f, d + f, b + d + f]
+    return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
+}
+
+export const analyzePageOperatorList = ({ fnArray, argsArray }, baseTransform, pageWidth, pageHeight) => {
+    const { OPS } = pdfjsLib ?? globalThis.pdfjsLib
+    const imageRects = []
     const stack = []
+    const grid = pageWidth > 0 && pageHeight > 0
+        ? new Uint8Array(PAGE_COVERAGE_GRID * PAGE_COVERAGE_GRID)
+        : null
     let ctm = baseTransform
+    let textOps = 0
+    let vectorOps = 0
+    let imageOps = 0
+    let maxImageCoverage = 0
+    let dominantRect = null
+    let unionCoverage = 0
+
+    const markCoverage = rect => {
+        if (!grid) return
+        const gx0 = Math.max(0, Math.floor((Math.max(0, rect[0]) / pageWidth) * PAGE_COVERAGE_GRID))
+        const gy0 = Math.max(0, Math.floor((Math.max(0, rect[1]) / pageHeight) * PAGE_COVERAGE_GRID))
+        const gx1 = Math.min(PAGE_COVERAGE_GRID, Math.ceil((Math.min(pageWidth, rect[2]) / pageWidth) * PAGE_COVERAGE_GRID))
+        const gy1 = Math.min(PAGE_COVERAGE_GRID, Math.ceil((Math.min(pageHeight, rect[3]) / pageHeight) * PAGE_COVERAGE_GRID))
+        for (let gy = gy0; gy < gy1; gy++) {
+            for (let gx = gx0; gx < gx1; gx++) grid[gy * PAGE_COVERAGE_GRID + gx] = 1
+        }
+    }
+
+    const addRasterRect = (rect, keepImage) => {
+        if (keepImage) imageRects.push(rect)
+        imageOps++
+        const width = Math.max(0, rect[2] - rect[0])
+        const height = Math.max(0, rect[3] - rect[1])
+        const coverage = pageWidth > 0 && pageHeight > 0
+            ? (width * height) / (pageWidth * pageHeight)
+            : 0
+        if (coverage > maxImageCoverage) {
+            maxImageCoverage = coverage
+            dominantRect = rect
+        }
+        markCoverage(rect)
+    }
+
     for (let i = 0; i < fnArray.length; i++) {
         const args = argsArray[i]
-        switch (fnArray[i]) {
+        const fn = fnArray[i]
+        switch (fn) {
             case OPS.save:
             case OPS.beginGroup:
                 stack.push(ctm)
@@ -546,21 +610,376 @@ const getImageRects = ({ fnArray, argsArray }, baseTransform) => {
                 ctm = multiply(multiply(baseTransform, args[2]), args[3])
                 break
             case OPS.paintImageXObject:
-            case OPS.paintInlineImageXObject: {
-                // images are painted into the unit square
-                const [a, b, c, d, e, f] = ctm
-                const xs = [e, a + e, c + e, a + c + e]
-                const ys = [f, b + f, d + f, b + d + f]
-                rects.push([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)])
+            case OPS.paintInlineImageXObject:
+                addRasterRect(unitRectFromCtm(ctm), true)
+                break
+            case OPS.paintImageMaskXObject:
+                addRasterRect(unitRectFromCtm(ctm), false)
+                break
+            case OPS.paintImageMaskXObjectGroup: {
+                const images = Array.isArray(args?.[0]?.transform) ? args : args?.[0]
+                for (const image of images ?? []) {
+                    if (image?.transform) addRasterRect(unitRectFromCtm(multiply(ctm, image.transform)), false)
+                }
+                break
+            }
+            case OPS.showText:
+            case OPS.showSpacedText:
+            case OPS.nextLineShowText:
+            case OPS.nextLineSetSpacingShowText:
+                textOps++
+                break
+            case OPS.fill:
+            case OPS.eoFill:
+            case OPS.stroke:
+            case OPS.closeStroke:
+            case OPS.fillStroke:
+            case OPS.eoFillStroke:
+            case OPS.closeFillStroke:
+            case OPS.closeEOFillStroke:
+            case OPS.constructPath:
+            case OPS.shadingFill:
+                vectorOps++
+                break
+        }
+    }
+
+    if (grid) {
+        let covered = 0
+        for (let i = 0; i < grid.length; i++) covered += grid[i]
+        unionCoverage = covered / grid.length
+    }
+
+    return {
+        imageRects,
+        textOps,
+        vectorOps,
+        imageOps,
+        maxImageCoverage,
+        unionCoverage,
+        dominantRect,
+        pageWidth,
+        pageHeight,
+    }
+}
+
+export const isScannedPage = analysis => {
+    if (!analysis || analysis.imageOps <= 0) return false
+    if (analysis.textOps > SCAN_MAX_TEXT_OPS || analysis.vectorOps > SCAN_MAX_VECTOR_OPS) return false
+    if (Math.max(analysis.maxImageCoverage, analysis.unionCoverage) < SCAN_IMAGE_COVERAGE) return false
+    if (analysis.maxImageCoverage < SCAN_DOMINANT_COVERAGE && analysis.unionCoverage < SCAN_TILED_COVERAGE) return false
+    const { dominantRect, pageWidth, pageHeight } = analysis
+    if (dominantRect && pageWidth > 0 && pageHeight > 0
+        && analysis.maxImageCoverage >= SCAN_IMAGE_COVERAGE) {
+        const rectWidth = dominantRect[2] - dominantRect[0]
+        const rectHeight = dominantRect[3] - dominantRect[1]
+        if (rectWidth > 0 && rectHeight > 0) {
+            const skew = (pageWidth / pageHeight) / (rectWidth / rectHeight)
+            if (skew > SCAN_MAX_ASPECT_SKEW || 1 / skew > SCAN_MAX_ASPECT_SKEW) return false
+        }
+    }
+    return true
+}
+
+export const extractPageFeatures = (data, width, height) => {
+    if (!data || width <= 0 || height <= 0) return null
+    const pixelCount = width * height
+    const stride = Math.max(1, Math.round(data.length / pixelCount))
+    const buckets = new Uint32Array(4096)
+    const blockLuminance = new Float64Array(FEATURE_GRID * FEATURE_GRID)
+    const blockCounts = new Uint32Array(FEATURE_GRID * FEATURE_GRID)
+    let samples = 0
+    let transparent = 0
+    let highLuminance = 0
+    let saturated = 0
+    let chromatic = 0
+    let luminanceSum = 0
+    let luminanceSqSum = 0
+    let perSide = 1
+    while ((perSide + 1) * (perSide + 1) * FEATURE_GRID * FEATURE_GRID <= FEATURE_MAX_SAMPLES) perSide++
+    const blockWidth = Math.max(1, Math.floor(width / FEATURE_GRID))
+    const blockHeight = Math.max(1, Math.floor(height / FEATURE_GRID))
+
+    for (let by = 0; by < FEATURE_GRID; by++) {
+        for (let bx = 0; bx < FEATURE_GRID; bx++) {
+            const x0 = bx * blockWidth
+            const y0 = by * blockHeight
+            const x1 = bx === FEATURE_GRID - 1 ? width : x0 + blockWidth
+            const y1 = by === FEATURE_GRID - 1 ? height : y0 + blockHeight
+            const stepX = x1 - x0 > perSide ? Math.floor((x1 - x0) / perSide) : 1
+            const stepY = y1 - y0 > perSide ? Math.floor((y1 - y0) / perSide) : 1
+            const blockIndex = by * FEATURE_GRID + bx
+            for (let y = y0; y < y1; y += stepY) {
+                for (let x = x0; x < x1; x += stepX) {
+                    if (samples >= FEATURE_MAX_SAMPLES) break
+                    const index = (y * width + x) * stride
+                    if (stride >= 4 && data[index + 3] < 8) {
+                        transparent++
+                        continue
+                    }
+                    const r = data[index] / 255
+                    const g = data[index + 1] / 255
+                    const b = data[index + 2] / 255
+                    const max = Math.max(r, g, b)
+                    const min = Math.min(r, g, b)
+                    const chroma = max - min
+                    const luminance = r * LUMA[0] + g * LUMA[1] + b * LUMA[2]
+                    samples++
+                    luminanceSum += luminance
+                    luminanceSqSum += luminance * luminance
+                    if (luminance > 0.72) highLuminance++
+                    if (chroma > 0.12) saturated++
+                    if (chroma > 0.06) chromatic++
+                    blockLuminance[blockIndex] += luminance
+                    blockCounts[blockIndex]++
+                    buckets[((data[index] >> 4) << 8) | ((data[index + 1] >> 4) << 4) | (data[index + 2] >> 4)]++
+                }
             }
         }
     }
-    return rects
+
+    if (samples === 0) return null
+
+    let significantBuckets = 0
+    for (let i = 0; i < buckets.length; i++) {
+        if (buckets[i] * 100 > samples) significantBuckets++
+    }
+    const luminanceMean = luminanceSum / samples
+    const luminanceVariance = Math.max(0, luminanceSqSum / samples - luminanceMean * luminanceMean)
+    let flatBlocks = 0
+    let textureSum = 0
+    for (let i = 0; i < blockLuminance.length; i++) {
+        if (blockCounts[i] <= 0) continue
+        const mean = blockLuminance[i] / blockCounts[i]
+        textureSum += (mean - luminanceMean) ** 2
+        if (mean > 0.78 || mean < 0.12) flatBlocks++
+    }
+    const textureScore = textureSum / (FEATURE_GRID * FEATURE_GRID)
+    const flatAreaRatio = flatBlocks / (FEATURE_GRID * FEATURE_GRID)
+
+    let borderCount = 0
+    let borderLight = 0
+    let brSum = 0
+    let bgSum = 0
+    let bbSum = 0
+    let brSqSum = 0
+    let bgSqSum = 0
+    let bbSqSum = 0
+    const addBorderSample = (x, y) => {
+        const index = (y * width + x) * stride
+        if (stride >= 4 && data[index + 3] < 8) return
+        const r = data[index] / 255
+        const g = data[index + 1] / 255
+        const b = data[index + 2] / 255
+        borderCount++
+        if (r * LUMA[0] + g * LUMA[1] + b * LUMA[2] > 0.72) borderLight++
+        brSum += r
+        bgSum += g
+        bbSum += b
+        brSqSum += r * r
+        bgSqSum += g * g
+        bbSqSum += b * b
+    }
+    const borderStepX = Math.max(1, Math.floor(width / 32))
+    const borderStepY = Math.max(1, Math.floor(height / 32))
+    for (let x = 0; x < width; x += borderStepX) {
+        addBorderSample(x, 0)
+        addBorderSample(x, height - 1)
+    }
+    for (let y = 0; y < height; y += borderStepY) {
+        addBorderSample(0, y)
+        addBorderSample(width - 1, y)
+    }
+    const borderN = Math.max(1, borderCount)
+    const borderVariance = (brSqSum / borderN - (brSum / borderN) ** 2)
+        + (bgSqSum / borderN - (bgSum / borderN) ** 2)
+        + (bbSqSum / borderN - (bbSum / borderN) ** 2)
+
+    return {
+        luminanceVariance,
+        highLuminanceRatio: highLuminance / samples,
+        saturatedPixelRatio: saturated / samples,
+        chromaticPixelRatio: chromatic / samples,
+        borderLightRatio: borderLight / borderN,
+        borderUniformity: clampUnit(1 - borderVariance / 0.12),
+        flatAreaRatio,
+        textureScore,
+        colorBucketRatio: significantBuckets / 4096,
+        transparentRatio: transparent / Math.max(1, samples + transparent),
+    }
 }
 
-// An image covering this much of the page is a scan of it: theme it like a
-// page, or a scanned book would stay white in a dark theme.
-const MAX_KEPT_IMAGE_COVERAGE = 0.5
+const getColorBuckets = features => Math.round(features.colorBucketRatio * 4096)
+
+const looksLikeColorfulIllustration = features => {
+    const buckets = getColorBuckets(features)
+    if (features.saturatedPixelRatio >= 0.12 && (buckets >= 14 || features.luminanceVariance >= 0.010)) return true
+    if (features.saturatedPixelRatio >= 0.15 && buckets >= 10) return true
+    if (features.chromaticPixelRatio >= 0.20 && features.luminanceVariance >= 0.008) return true
+    return false
+}
+
+const looksLikeBwLineArtScan = features => {
+    const agedSepia = features.highLuminanceRatio > 0.86 && features.highLuminanceRatio < 0.985
+        && features.luminanceVariance >= 0.004 && features.luminanceVariance < 0.030
+        && features.saturatedPixelRatio >= 0.20 && features.saturatedPixelRatio < 0.34
+        && features.chromaticPixelRatio >= 0.45 && features.chromaticPixelRatio < 0.98
+        && features.flatAreaRatio >= 0.035 && features.flatAreaRatio < 0.13
+        && features.borderLightRatio >= 0.62 && features.borderLightRatio < 0.80
+    if (agedSepia) return true
+    if (features.saturatedPixelRatio >= 0.05) return false
+    if (features.chromaticPixelRatio >= 0.06) return false
+    if (features.highLuminanceRatio < 0.55) return false
+    if (features.luminanceVariance < 0.018) return false
+    if (features.highLuminanceRatio > 0.92 && features.luminanceVariance < 0.022) return false
+    if (features.luminanceVariance > 0.034) {
+        if (features.luminanceVariance > 0.048) return false
+        if (features.flatAreaRatio < 0.34 || features.borderLightRatio < 0.62) return false
+    }
+    return true
+}
+
+const looksLikeGrayscalePhoto = features => {
+    if (features.saturatedPixelRatio > 0.08 || features.chromaticPixelRatio > 0.12) return false
+    if (features.luminanceVariance < 0.014) return false
+    if (features.flatAreaRatio > 0.58 && features.luminanceVariance < 0.022) return false
+    if (features.flatAreaRatio > 0.48 && features.highLuminanceRatio > 0.50) return false
+    if (features.highLuminanceRatio > 0.62 && features.luminanceVariance < 0.035) return false
+    return true
+}
+
+const looksLikeSoftCreamIllustration = features =>
+    features.highLuminanceRatio > 0.90
+    && features.luminanceVariance < 0.022
+    && features.saturatedPixelRatio < 0.10
+    && (features.flatAreaRatio > 0.58 || getColorBuckets(features) >= 14 || features.textureScore >= 0.004)
+
+const looksLikeTrueFullPageScan = features => {
+    if (looksLikeColorfulIllustration(features) || looksLikeGrayscalePhoto(features)) return false
+    if (features.highLuminanceRatio > 0.58 && features.saturatedPixelRatio < 0.10 && features.chromaticPixelRatio < 0.12) return true
+    if (features.highLuminanceRatio > 0.45 && features.saturatedPixelRatio < 0.12
+        && (features.luminanceVariance < 0.020 || getColorBuckets(features) <= 18)) return true
+    return false
+}
+
+export const classifyScannedPage = features => {
+    if (!features) return 'photo'
+    const nearBlankPaper = features.highLuminanceRatio > 0.92
+        && features.saturatedPixelRatio < 0.05
+        && features.chromaticPixelRatio < 0.12
+        && features.flatAreaRatio > 0.55
+    if (nearBlankPaper || looksLikeBwLineArtScan(features)) return 'document'
+    if (looksLikeColorfulIllustration(features)) return 'illustration'
+    if (looksLikeGrayscalePhoto(features)) return 'photo'
+    if (looksLikeSoftCreamIllustration(features)) return 'illustration'
+    if (looksLikeTrueFullPageScan(features)) return 'document'
+    return 'photo'
+}
+
+export const applyColorMatrixPixels = (data, matrix) => {
+    if (!matrix) return
+    for (let i = 0; i + 3 < data.length; i += 4) {
+        const r = data[i] / 255
+        const g = data[i + 1] / 255
+        const b = data[i + 2] / 255
+        const a = data[i + 3] / 255
+        data[i] = clampByte((matrix[0] * r + matrix[1] * g + matrix[2] * b + matrix[3] * a + matrix[4]) * 255)
+        data[i + 1] = clampByte((matrix[5] * r + matrix[6] * g + matrix[7] * b + matrix[8] * a + matrix[9]) * 255)
+        data[i + 2] = clampByte((matrix[10] * r + matrix[11] * g + matrix[12] * b + matrix[13] * a + matrix[14]) * 255)
+    }
+}
+
+export const remapScanPixels = (data, width, height, foreground, background) => {
+    const fg = typeof foreground === 'string' ? parseHexColor(foreground) : foreground
+    const bg = typeof background === 'string' ? parseHexColor(background) : background
+    if (!fg || !bg) return false
+    const pixelCount = width * height
+    const stride = Math.max(1, Math.round(data.length / Math.max(1, pixelCount)))
+    for (let p = 0, i = 0; p < pixelCount; p++, i += stride) {
+        if (i + 2 >= data.length) break
+        const r = data[i] / 255
+        const g = data[i + 1] / 255
+        const b = data[i + 2] / 255
+        const max = Math.max(r, g, b)
+        const min = Math.min(r, g, b)
+        const chroma = max - min
+        const luminance = r * LUMA[0] + g * LUMA[1] + b * LUMA[2]
+        const paperWeight = smoothStep(0.34, 0.58, luminance)
+        const inkWeight = 1 - paperWeight
+        let outR = fg[0] * inkWeight + bg[0] * paperWeight
+        let outG = fg[1] * inkWeight + bg[1] * paperWeight
+        let outB = fg[2] * inkWeight + bg[2] * paperWeight
+        let photoWeight = smoothStep(0.14, 0.32, chroma)
+        if (luminance > 0.82) photoWeight *= smoothStep(0.30, 0.50, chroma)
+        if (photoWeight > 0) {
+            let photoR = r
+            let photoG = g
+            let photoB = b
+            if (luminance > 0.55) {
+                const targetLuminance = 0.55 + 0.07 * Math.min(1, (luminance - 0.55) / 0.45)
+                const scale = luminance > 0 ? targetLuminance / luminance : 1
+                photoR = r * scale
+                photoG = g * scale
+                photoB = b * scale
+            }
+            const photoLuminance = photoR * LUMA[0] + photoG * LUMA[1] + photoB * LUMA[2]
+            const darken = smoothStep(0.55, 0.88, photoLuminance) * 0.12
+            photoR = photoR * (1 - darken) + bg[0] * darken
+            photoG = photoG * (1 - darken) + bg[1] * darken
+            photoB = photoB * (1 - darken) + bg[2] * darken
+            outR = outR * (1 - photoWeight) + photoR * photoWeight
+            outG = outG * (1 - photoWeight) + photoG * photoWeight
+            outB = outB * (1 - photoWeight) + photoB * photoWeight
+        }
+        data[i] = clampByte(outR * 255)
+        data[i + 1] = clampByte(outG * 255)
+        data[i + 2] = clampByte(outB * 255)
+    }
+    return true
+}
+
+const extractCanvasFeatures = canvas => {
+    const { width, height } = canvas
+    if (width <= 0 || height <= 0) return null
+    const scale = Math.min(1, THUMBNAIL_MAX_DIM / Math.max(width, height))
+    const thumbWidth = Math.max(1, Math.round(width * scale))
+    const thumbHeight = Math.max(1, Math.round(height * scale))
+    const ownerDocument = canvas.ownerDocument ?? document
+    const thumb = ownerDocument.createElement('canvas')
+    thumb.width = thumbWidth
+    thumb.height = thumbHeight
+    try {
+        const ctx = thumb.getContext('2d', { willReadFrequently: true })
+        if (!ctx) return null
+        ctx.drawImage(canvas, 0, 0, thumbWidth, thumbHeight)
+        const { data } = ctx.getImageData(0, 0, thumbWidth, thumbHeight)
+        return extractPageFeatures(data, thumbWidth, thumbHeight)
+    } catch (error) {
+        console.warn('[pdf-dark] failed to sample page thumbnail', error)
+        return null
+    } finally {
+        thumb.width = 0
+        thumb.height = 0
+    }
+}
+
+const transformCanvasPixels = (canvas, transform) => {
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    const { width, height } = canvas
+    for (let y = 0; y < height; y += PIXEL_STRIP_ROWS) {
+        const rows = Math.min(PIXEL_STRIP_ROWS, height - y)
+        const imageData = ctx.getImageData(0, y, width, rows)
+        transform(imageData.data, width, rows)
+        ctx.putImageData(imageData, 0, y)
+    }
+}
+
+const applyScanDarkMode = (canvas, pageColors) => {
+    transformCanvasPixels(canvas, (data, width, height) => {
+        remapScanPixels(data, width, height, pageColors.foreground, pageColors.background)
+    })
+}
 
 const applyPageColors = (canvas, matrix, imageRects) => {
     const { width, height } = canvas
@@ -579,16 +998,38 @@ const applyPageColors = (canvas, matrix, imageRects) => {
             return { copy, x, y }
         })
     const ctx = canvas.getContext('2d')
+    if (!ctx) return
     ctx.save()
     ctx.setTransform(1, 0, 0, 1, 0, 0)
-    ctx.filter = getPageColorFilter(matrix)
-    ctx.drawImage(canvas, 0, 0)
-    ctx.filter = 'none'
+    if (typeof ctx.filter === 'string') {
+        ctx.filter = getPageColorFilter(matrix)
+        ctx.drawImage(canvas, 0, 0)
+        ctx.filter = 'none'
+    } else {
+        transformCanvasPixels(canvas, data => applyColorMatrixPixels(data, matrix))
+    }
     for (const { copy, x, y } of kept) {
         ctx.drawImage(copy, x, y)
         copy.width = copy.height = 0
     }
     ctx.restore()
+}
+
+const applyPdfPageColors = (canvas, pageColors, analysis, pageNumber) => {
+    const colorMatrix = pageColors && getPageColorMatrix(pageColors)
+    if (!colorMatrix) return
+    const fg = parseHexColor(pageColors.foreground)
+    const bg = parseHexColor(pageColors.background)
+    const isDarkPalette = fg && bg && colorLuminance(bg) < colorLuminance(fg)
+    if (isDarkPalette && analysis && isScannedPage(analysis)) {
+        const start = performance.now()
+        const features = extractCanvasFeatures(canvas)
+        const kind = features ? classifyScannedPage(features) : 'photo'
+        if (kind === 'document') applyScanDarkMode(canvas, pageColors)
+        console.log(`[pdf-dark] page=${pageNumber} kind=${kind} coverage=${Math.max(analysis.maxImageCoverage, analysis.unionCoverage).toFixed(2)} textOps=${analysis.textOps} vectorOps=${analysis.vectorOps} ms=${Math.round(performance.now() - start)}`)
+        return
+    }
+    applyPageColors(canvas, colorMatrix, pageColors.keepImages ? analysis?.imageRects ?? [] : [])
 }
 
 // Render one region of a page on its own, without page colors.
@@ -707,9 +1148,6 @@ const render = async (page, doc, zoom, pageColors) => {
         }
     }
 
-    const imageRects = operatorList ? getImageRects(operatorList, renderViewport.transform) : []
-    if (colorMatrix) applyPageColors(canvas, colorMatrix, pageColors.keepImages ? imageRects : [])
-
     // Bail out if a newer render has started or iframe was removed
     if (renderGenerations.get(doc) !== generation || !doc.defaultView) {
         canvas.width = 0
@@ -718,6 +1156,12 @@ const render = async (page, doc, zoom, pageColors) => {
         endRender('[superseded]')
         return
     }
+
+    const analysis = operatorList
+        ? analyzePageOperatorList(operatorList, renderViewport.transform, renderViewport.width, renderViewport.height)
+        : null
+    const imageRects = analysis?.imageRects ?? []
+    if (colorMatrix) applyPdfPageColors(canvas, pageColors, analysis, page.pageNumber)
 
     const canvasElement = doc.querySelector('#canvas')
     if (!canvasElement) {
