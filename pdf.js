@@ -741,8 +741,10 @@ export const extractPageFeatures = (data, width, height) => {
     if (samples === 0) return null
 
     let significantBuckets = 0
+    let dominantBucketCount = 0
     for (let i = 0; i < buckets.length; i++) {
         if (buckets[i] * 100 > samples) significantBuckets++
+        if (buckets[i] > dominantBucketCount) dominantBucketCount = buckets[i]
     }
     const luminanceMean = luminanceSum / samples
     const luminanceVariance = Math.max(0, luminanceSqSum / samples - luminanceMean * luminanceMean)
@@ -805,6 +807,7 @@ export const extractPageFeatures = (data, width, height) => {
         flatAreaRatio,
         textureScore,
         colorBucketRatio: significantBuckets / 4096,
+        dominantColorRatio: dominantBucketCount / samples,
         transparentRatio: transparent / Math.max(1, samples + transparent),
     }
 }
@@ -854,6 +857,17 @@ const looksLikeSoftCreamIllustration = features =>
     && features.saturatedPixelRatio < 0.10
     && (features.flatAreaRatio > 0.58 || getColorBuckets(features) >= 14 || features.textureScore >= 0.004)
 
+const looksLikePaperBackedTextScan = features => {
+    const buckets = getColorBuckets(features)
+    return features.highLuminanceRatio > 0.60
+        && features.flatAreaRatio > 0.45
+        && features.borderLightRatio > 0.70
+        && features.borderUniformity > 0.55
+        && (features.luminanceVariance > 0.012 || features.flatAreaRatio > 0.80)
+        && features.dominantColorRatio > 0.50
+        && buckets <= 10
+}
+
 const looksLikeTrueFullPageScan = features => {
     if (looksLikeColorfulIllustration(features) || looksLikeGrayscalePhoto(features)) return false
     if (features.highLuminanceRatio > 0.58 && features.saturatedPixelRatio < 0.10 && features.chromaticPixelRatio < 0.12) return true
@@ -868,7 +882,8 @@ export const classifyScannedPage = features => {
         && features.saturatedPixelRatio < 0.05
         && features.chromaticPixelRatio < 0.12
         && features.flatAreaRatio > 0.55
-    if (nearBlankPaper || looksLikeBwLineArtScan(features)) return 'document'
+    if (nearBlankPaper || looksLikeBwLineArtScan(features)
+        || looksLikePaperBackedTextScan(features)) return 'document'
     if (looksLikeColorfulIllustration(features)) return 'illustration'
     if (looksLikeGrayscalePhoto(features)) return 'photo'
     if (looksLikeSoftCreamIllustration(features)) return 'illustration'
@@ -963,15 +978,21 @@ const extractCanvasFeatures = canvas => {
     }
 }
 
-const transformCanvasPixels = (canvas, transform) => {
+export const transformCanvasPixels = (canvas, transform) => {
     const ctx = canvas.getContext('2d')
-    if (!ctx) return
+    if (!ctx) return false
     const { width, height } = canvas
-    for (let y = 0; y < height; y += PIXEL_STRIP_ROWS) {
-        const rows = Math.min(PIXEL_STRIP_ROWS, height - y)
-        const imageData = ctx.getImageData(0, y, width, rows)
-        transform(imageData.data, width, rows)
-        ctx.putImageData(imageData, 0, y)
+    try {
+        for (let y = 0; y < height; y += PIXEL_STRIP_ROWS) {
+            const rows = Math.min(PIXEL_STRIP_ROWS, height - y)
+            const imageData = ctx.getImageData(0, y, width, rows)
+            transform(imageData.data, width, rows)
+            ctx.putImageData(imageData, 0, y)
+        }
+        return true
+    } catch (error) {
+        console.warn('[pdf-dark] failed to transform canvas pixels', error)
+        return false
     }
 }
 
